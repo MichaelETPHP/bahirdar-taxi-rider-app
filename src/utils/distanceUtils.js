@@ -21,6 +21,14 @@ export function formatDistance(km) {
   return `${km.toFixed(1)} km`;
 }
 
+/** Search-result distance: "230 m", "1.5 km", "23 km"; '' when unknown. */
+export function formatMeters(meters) {
+  if (meters == null || !Number.isFinite(Number(meters))) return '';
+  const m = Number(meters);
+  if (m < 1000) return `${Math.round(m / 10) * 10} m`;
+  return `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} km`;
+}
+
 export function estimateDuration(distanceKm, speedKmh = 25) {
   return Math.ceil((distanceKm / speedKmh) * 60);
 }
