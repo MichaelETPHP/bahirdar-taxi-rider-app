@@ -21,17 +21,26 @@ import {
   Search,
   X,
   Navigation,
-  ChevronRight,
+  Landmark,
+  TrendingUp,
+  Star,
+  MapPinOff,
 } from 'lucide-react-native';
 import { colors } from '../../constants/colors';
 import { fontSize, fontWeight, fontFamilySemiBold, fontFamilyMedium, fontFamilyRegular } from '../../constants/typography';
 import { borderRadius, shadow, inputHeight } from '../../constants/layout';
 import useLocationStore from '../../store/locationStore';
-import { searchPlaces, getPlaceDetails, detectCity } from '../../services/locationServiceV2';
+import {
+  searchPlaces,
+  searchPlacesFull,
+  getPlaceDetails,
+  detectCity,
+  newPlacesSession,
+} from '../../services/locationServiceV2';
 import { saveSearchPlace, getSearchHistory, removeFromHistory, clearSearchHistory } from '../../services/searchHistoryService';
+import { formatMeters } from '../../utils/distanceUtils';
 
-const SEARCH_DEBOUNCE_MS = 280;
-const SEARCH_RADIUS_KM = 20; // tight city-level radius for place search bias
+const SEARCH_DEBOUNCE_MS = 250;
 
 // City centers — used when userCoords not yet available
 // Keys match the area field returned by detectCity (city.toLowerCase().replace(/\s+/g,''))
@@ -40,35 +49,53 @@ const CITY_CENTERS = {
   addisababa:  { latitude: 9.0192,  longitude: 38.7469 },
 };
 
+const SOURCE_ICON = { landmark: Landmark, popular: TrendingUp };
+
+/** Server result → list row. Landmarks / full-search results carry coordinates already. */
+function toRow(p) {
+  return {
+    placeId: p.placeId,
+    name: p.mainText,
+    address: [p.category, p.secondaryText].filter(Boolean).join(' · '),
+    description: p.description,
+    source: p.source,
+    distanceMeters: p.distanceMeters ?? null,
+    rating: p.rating ?? null,
+    lat: p.lat,
+    lng: p.lng,
+  };
+}
 
 export default function SearchScreen({ navigation }) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [fullSearch, setFullSearch] = useState(false); // results came from the Search key
   const [selecting, setSelecting] = useState(false);
+  const [notice, setNotice] = useState(null);          // e.g. picked place outside the city
   const [searchHistory, setSearchHistory] = useState([]);
-  const [detectedCity, setDetectedCity] = useState(null); // 'bahirdar' | 'addis' | null
+  const [city, setCity] = useState(null);              // { key, name, available }
   const debounceRef = useRef(null);
   const searchSeqRef = useRef(0);
+  const sessionRef = useRef(newPlacesSession());
   const inputRef = useRef(null);
-  const resultAnim = useRef(new Animated.Value(0)).current;
+  const resultAnim = useRef(new Animated.Value(1)).current;
+  const hadResultsRef = useRef(false);
 
   const {
     setDestination, addToRecentDestination,
     recentDestinations, userCoords,
   } = useLocationStore();
 
-  // Resolve which city center to bias searches towards
+  // Resolve which point to search around
   const getBiasCoords = useCallback(() => {
     if (userCoords?.latitude && userCoords?.longitude) {
       return { lat: userCoords.latitude, lng: userCoords.longitude };
     }
-    // fallback: use detected city, or Bahir Dar — this is a Bahir Dar-only
-    // app, so that's the correct default while GPS/city-detection are still
-    // pending, not Addis Ababa.
-    const center = (detectedCity && CITY_CENTERS[detectedCity]) ? CITY_CENTERS[detectedCity] : CITY_CENTERS.bahirdar;
+    // Bahir Dar is the default while GPS / city detection are still pending.
+    const center = (city?.key && CITY_CENTERS[city.key]) ? CITY_CENTERS[city.key] : CITY_CENTERS.bahirdar;
     return { lat: center.latitude, lng: center.longitude };
-  }, [userCoords, detectedCity]);
+  }, [userCoords, city]);
 
   // Detect city on mount
   useEffect(() => {
@@ -76,7 +103,8 @@ export default function SearchScreen({ navigation }) {
     const lng = userCoords?.longitude;
     if (!lat || !lng) return;
     detectCity(lat, lng).then((result) => {
-      if (result?.area) setDetectedCity(result.area);
+      if (!result) return;
+      setCity({ key: result.area, name: result.isActive ? result.city : null, available: !!result.isActive });
     });
   }, []);
 
@@ -95,44 +123,38 @@ export default function SearchScreen({ navigation }) {
     setSearchHistory([]);
   }, []);
 
-  // Animate results in
+  // Fade the list in only when it first appears — not on every keystroke,
+  // which riders do dozens of times per search.
   useEffect(() => {
-    if (results.length > 0) {
+    const has = results.length > 0;
+    if (has && !hadResultsRef.current) {
       resultAnim.setValue(0);
       Animated.timing(resultAnim, {
-        toValue: 1, duration: 200, useNativeDriver: true, easing: Easing.out(Easing.quad),
+        toValue: 1, duration: 180, useNativeDriver: true, easing: Easing.bezier(0.23, 1, 0.32, 1),
       }).start();
     }
+    hadResultsRef.current = has;
   }, [results]);
 
-  // Debounced search
+  // Debounced as-you-type search
   useEffect(() => {
+    setNotice(null);
+    setFullSearch(false);
     if (!query.trim()) {
       setResults([]);
+      setLoading(false);
       return;
     }
     if (debounceRef.current) clearTimeout(debounceRef.current);
-    // Network responses can arrive out of order — e.g. the request for
-    // "Bahir D" can resolve after the request for "Bahir Dar" if the first
-    // one happens to take longer. Without a guard, that stale response
-    // would overwrite the newer, more relevant results. Bumping a sequence
-    // number on every keystroke and only applying a response if it's still
-    // the latest one in flight fixes that, regardless of resolution order.
+    // Responses can arrive out of order; only the latest request may write.
     const seq = ++searchSeqRef.current;
     debounceRef.current = setTimeout(async () => {
       setLoading(true);
       try {
         const { lat, lng } = getBiasCoords();
-        const apiResults = await searchPlaces(query.trim(), lat, lng, SEARCH_RADIUS_KM * 1000);
-        if (seq !== searchSeqRef.current) return; // a newer search has since started
-        setResults(
-          apiResults.map((p) => ({
-            placeId: p.placeId,
-            name: p.mainText,
-            address: p.secondaryText,
-            description: p.description,
-          })),
-        );
+        const apiResults = await searchPlaces(query.trim(), lat, lng, { session: sessionRef.current });
+        if (seq !== searchSeqRef.current) return;
+        setResults(apiResults.map(toRow));
       } catch {
         if (seq === searchSeqRef.current) setResults([]);
       } finally {
@@ -142,22 +164,47 @@ export default function SearchScreen({ navigation }) {
     return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
   }, [query, getBiasCoords]);
 
+  // Search key → full results (up to 20, with coordinates and ratings)
+  const runFullSearch = useCallback(async () => {
+    const q = query.trim();
+    if (q.length < 2) return;
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    const seq = ++searchSeqRef.current;
+    setLoading(true);
+    try {
+      const { lat, lng } = getBiasCoords();
+      const list = await searchPlacesFull(q, lat, lng);
+      if (seq !== searchSeqRef.current) return;
+      setResults(list.map(toRow));
+      setFullSearch(true);
+    } finally {
+      if (seq === searchSeqRef.current) setLoading(false);
+    }
+  }, [query, getBiasCoords]);
+
   const resolveCoords = useCallback(async (item) => {
-    if (item.lat != null && item.lng != null) return item;
+    if (item.lat != null && item.lng != null) {
+      return { placeId: item.placeId, name: item.name, address: item.description || item.address, lat: item.lat, lng: item.lng };
+    }
     if (!item.placeId) return null;
-    const details = await getPlaceDetails(item.placeId);
+    const { lat, lng } = getBiasCoords();
+    const details = await getPlaceDetails(item.placeId, { lat, lng, session: sessionRef.current });
+    if (details?.outside) {
+      setNotice(details.message || 'That place is outside the service area.');
+      return null;
+    }
     return details || null;
-  }, []);
+  }, [getBiasCoords]);
 
   const handleSelect = useCallback(
     async (item) => {
       setSelecting(true);
+      setNotice(null);
 
-      let finalItem = await resolveCoords(item);
+      const finalItem = await resolveCoords(item);
+      // A pick ends the Google billing session; the next search starts a new one.
+      sessionRef.current = newPlacesSession();
       if (!finalItem) { setSelecting(false); return; }
-
-      // Destination is never restricted — riders can go anywhere (airport, nearby town, etc.)
-      // The backend validates the PICKUP location against active service areas.
 
       try {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -203,8 +250,10 @@ export default function SearchScreen({ navigation }) {
   const renderResult = useCallback(
     ({ item, section }) => {
       const isRecent = section?.key === 'recent' || section?.key === 'history';
-      const IconComp = isRecent ? Clock : MapPin;
+      const IconComp = isRecent ? Clock : (SOURCE_ICON[item.source] ?? MapPin);
+      const isLandmark = !isRecent && item.source === 'landmark';
       const needle   = isRecent ? '' : query.trim();
+      const distance = isRecent ? '' : formatMeters(item.distanceMeters);
 
       return (
         <TouchableOpacity
@@ -212,9 +261,11 @@ export default function SearchScreen({ navigation }) {
           onPress={() => handleSelect(item)}
           activeOpacity={0.7}
           disabled={selecting}
+          accessibilityRole="button"
+          accessibilityLabel={[item.name, item.address, distance].filter(Boolean).join(', ')}
         >
-          <View style={[styles.itemIcon, isRecent && styles.itemIconRecent]}>
-            <IconComp size={15} color={isRecent ? colors.textSecondary : colors.primary} />
+          <View style={[styles.itemIcon, isRecent && styles.itemIconRecent, isLandmark && styles.itemIconLandmark]}>
+            <IconComp size={15} color={isRecent ? colors.textSecondary : isLandmark ? '#7C3AED' : colors.primary} />
           </View>
           <View style={styles.itemText}>
             <HighlightText text={item.name} query={needle} style={styles.itemName} />
@@ -227,11 +278,20 @@ export default function SearchScreen({ navigation }) {
               onPress={() => handleDeleteHistoryItem(item.placeId)}
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               style={styles.deleteBtn}
+              accessibilityLabel={`Remove ${item.name}`}
             >
               <X size={14} color={colors.textSecondary} />
             </TouchableOpacity>
           ) : (
-            <ChevronRight size={13} color={colors.border} />
+            <View style={styles.itemMeta}>
+              {!!distance && <Text style={styles.itemDistance}>{distance}</Text>}
+              {item.rating != null && (
+                <View style={styles.ratingRow}>
+                  <Star size={10} color={colors.warning} fill={colors.warning} />
+                  <Text style={styles.ratingText}>{Number(item.rating).toFixed(1)}</Text>
+                </View>
+              )}
+            </View>
           )}
         </TouchableOpacity>
       );
@@ -260,9 +320,8 @@ export default function SearchScreen({ navigation }) {
   }
 
   const isSearching = query.trim().length > 0;
-  const cityLabel   = detectedCity === 'bahirdar'   ? 'Bahir Dar'
-                    : detectedCity === 'addisababa' ? 'Addis Ababa'
-                    : 'your city';
+  const outsideArea = city?.available === false;
+  const cityLabel   = city?.name || 'your city';
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -275,6 +334,7 @@ export default function SearchScreen({ navigation }) {
           }}
           style={styles.backBtn}
           hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          accessibilityLabel="Back"
         >
           <ArrowLeft size={20} color={colors.textPrimary} />
         </TouchableOpacity>
@@ -288,14 +348,16 @@ export default function SearchScreen({ navigation }) {
             placeholderTextColor={colors.textSecondary}
             value={query}
             onChangeText={setQuery}
+            onSubmitEditing={runFullSearch}
             autoFocus
+            autoCorrect={false}
             returnKeyType="search"
             selectionColor={colors.primary}
           />
           {loading ? (
             <ActivityIndicator size="small" color={colors.primary} style={styles.inputRight} />
           ) : query.length > 0 ? (
-            <TouchableOpacity onPress={() => setQuery('')} style={styles.inputRight} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+            <TouchableOpacity onPress={() => setQuery('')} style={styles.inputRight} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }} accessibilityLabel="Clear search">
               <X size={16} color={colors.textSecondary} />
             </TouchableOpacity>
           ) : null}
@@ -311,8 +373,16 @@ export default function SearchScreen({ navigation }) {
         </View>
       )}
 
+      {/* Picked place was outside the city */}
+      {!!notice && (
+        <View style={styles.noticeRow} accessibilityLiveRegion="polite">
+          <MapPinOff size={14} color={colors.mapDestination} />
+          <Text style={styles.noticeText}>{notice}</Text>
+        </View>
+      )}
+
       {/* City tag */}
-      {!isSearching && detectedCity && (
+      {!isSearching && city?.name && (
         <View style={styles.cityTag}>
           <Navigation size={11} color={colors.primary} />
           <Text style={styles.cityTagText}>Showing places in {cityLabel}</Text>
@@ -336,19 +406,35 @@ export default function SearchScreen({ navigation }) {
             ListHeaderComponent={
               results.length > 0 ? (
                 <View style={styles.searchResultsHeader}>
-                  <Text style={styles.sectionLabel}>Search Results</Text>
+                  <Text style={styles.sectionLabel}>{fullSearch ? `All results in ${cityLabel}` : 'Search Results'}</Text>
                 </View>
+              ) : null
+            }
+            ListFooterComponent={
+              !fullSearch && !loading && query.trim().length >= 2 && !outsideArea ? (
+                <TouchableOpacity style={styles.moreRow} onPress={runFullSearch} activeOpacity={0.7} accessibilityRole="button">
+                  <View style={styles.moreIcon}>
+                    <Search size={14} color={colors.primary} />
+                  </View>
+                  <Text style={styles.moreText} numberOfLines={1}>
+                    See all results for “{query.trim()}”
+                  </Text>
+                </TouchableOpacity>
               ) : null
             }
             ListEmptyComponent={
               !loading ? (
                 <View style={styles.noResults}>
                   <View style={styles.noResultsIcon}>
-                    <Search size={26} color={colors.border} />
+                    {outsideArea ? <MapPinOff size={26} color={colors.border} /> : <Search size={26} color={colors.border} />}
                   </View>
-                  <Text style={styles.noResultsTitle}>No places found</Text>
+                  <Text style={styles.noResultsTitle}>
+                    {outsideArea ? "We're not in your area yet" : `No places found in ${cityLabel}`}
+                  </Text>
                   <Text style={styles.noResultsSub}>
-                    Try a landmark, neighbourhood or street name in {cityLabel}
+                    {outsideArea
+                      ? 'Bahiran rides are only available inside our service cities.'
+                      : 'Try a landmark, neighbourhood or street name'}
                   </Text>
                 </View>
               ) : (
@@ -543,7 +629,72 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
   },
+  itemIconLandmark: {
+    backgroundColor: '#7C3AED14',
+  },
   itemText: { flex: 1, minWidth: 0 },
+  itemMeta: {
+    alignItems: 'flex-end',
+    gap: 3,
+    minWidth: 44,
+  },
+  itemDistance: {
+    fontSize: fontSize.xs,
+    fontFamily: fontFamilyMedium,
+    fontWeight: fontWeight.medium,
+    color: colors.textSecondary,
+    fontVariant: ['tabular-nums'],
+  },
+  ratingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  ratingText: {
+    fontSize: fontSize.xs,
+    fontFamily: fontFamilyMedium,
+    color: colors.textSecondary,
+    fontVariant: ['tabular-nums'],
+  },
+  moreRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+  },
+  moreIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: 1,
+    borderColor: `${colors.primary}30`,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  moreText: {
+    flex: 1,
+    fontSize: fontSize.base,
+    fontFamily: fontFamilySemiBold,
+    fontWeight: fontWeight.semibold,
+    color: colors.primary,
+  },
+  noticeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    backgroundColor: `${colors.mapDestination}0F`,
+    borderBottomWidth: 1,
+    borderBottomColor: `${colors.mapDestination}26`,
+  },
+  noticeText: {
+    flex: 1,
+    fontSize: fontSize.sm,
+    fontFamily: fontFamilyMedium,
+    color: colors.textPrimary,
+  },
   itemName: {
     fontSize: fontSize.lg,
     fontFamily: fontFamilySemiBold,

@@ -287,6 +287,9 @@ export default function ConfirmRideScreen({ navigation, route }) {
       } else if (status === 422 && code === 'OUTSIDE_SERVICE_AREA') {
         title = 'Service Unavailable';
         msg = 'Service not available in your area yet.';
+      } else if (status === 422 && code === 'DROPOFF_OUTSIDE_SERVICE_AREA') {
+        title = 'Destination Outside City';
+        msg = err.message || 'Pick a destination inside the city.';
       }
 
       if (status === 409 || code === 'ACTIVE_TRIP_EXISTS') {

@@ -100,11 +100,21 @@ export async function reverseGeocode(lat, lng) {
 }
 
 /**
- * STEP 3: Search for places (Autocomplete)
- * Real-time search as user types
+ * Google session token — groups every keystroke of one search plus the
+ * final pick into a single billed Places session. Make a new one each time
+ * the search screen opens and after each pick.
  */
-export async function searchPlaces(query, lat, lng, radiusMeters = 20000) {
-  // Validate input
+export function newPlacesSession() {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * STEP 3: Search for places (Autocomplete)
+ * Real-time search as user types. The server scopes results to the
+ * service area the rider is in (admin "Lock to city"), puts admin
+ * landmarks first, and adds `distanceMeters` / `lat` / `lng` when known.
+ */
+export async function searchPlaces(query, lat, lng, { session } = {}) {
   if (!query || query.trim().length < 2) {
     return [];
   }
@@ -114,36 +124,60 @@ export async function searchPlaces(query, lat, lng, radiusMeters = 20000) {
     if (lat != null && lng != null) {
       params.append('lat', String(lat));
       params.append('lng', String(lng));
-      params.append('radius', String(Math.round(radiusMeters)));
     }
+    if (session) params.append('session', session);
 
     const result = await apiRequest('GET', `/geo/places/autocomplete?${params}`);
-    const predictions = result?.data ?? [];
-    console.log('[Places] Found', predictions.length, 'predictions');
-    return predictions;
+    return result?.data ?? [];
   } catch (error) {
-    console.error('[Places] Search failed:', error?.message);
+    if (__DEV__) console.warn('[Places] Search failed:', error?.message);
+    return [];
+  }
+}
+
+/**
+ * "Search" key: up to 20 Google places with coordinates (rating, category),
+ * so picking one needs no details call.
+ */
+export async function searchPlacesFull(query, lat, lng) {
+  if (!query || query.trim().length < 2) return [];
+  try {
+    const params = new URLSearchParams({ query: query.trim() });
+    if (lat != null && lng != null) {
+      params.append('lat', String(lat));
+      params.append('lng', String(lng));
+    }
+    const result = await apiRequest('GET', `/geo/places/search?${params}`);
+    return result?.data ?? [];
+  } catch (error) {
+    if (__DEV__) console.warn('[Places] Full search failed:', error?.message);
     return [];
   }
 }
 
 /**
  * STEP 4: Get details of a specific place
- * After user selects from search results
+ * After user selects from search results. Sending the rider's position
+ * lets the server refuse a place outside a locked service area:
+ * returns `{ outside: true, message }` in that case.
  */
-export async function getPlaceDetails(placeId) {
-  if (!placeId) {
-    console.error('❌ Missing placeId');
-    return null;
-  }
+export async function getPlaceDetails(placeId, { lat, lng, session } = {}) {
+  if (!placeId) return null;
 
   try {
-    console.log('[Places] Details for placeId:', placeId?.substring(0, 20));
     const params = new URLSearchParams({ place_id: placeId });
+    if (lat != null && lng != null) {
+      params.append('lat', String(lat));
+      params.append('lng', String(lng));
+    }
+    if (session) params.append('session', session);
     const result = await apiRequest('GET', `/geo/places/details?${params}`);
     return result?.data ?? null;
   } catch (error) {
-    console.error('[Places] Details failed:', error?.message);
+    if (error?.status === 422 && error?.code === 'OUTSIDE_SERVICE_AREA') {
+      return { outside: true, message: error.message };
+    }
+    if (__DEV__) console.warn('[Places] Details failed:', error?.message);
     return null;
   }
 }
